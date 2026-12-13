@@ -1,16 +1,27 @@
+import { useQuery } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { useSearchParams } from 'react-router';
+import { searchAddons } from '@/addons/resolve';
+import { addonName, ensureAddonsLoaded, useAddons } from '@/addons/store';
+import { TrackList } from '@/components/music/TrackList';
+import { config } from '@/config';
+import type { Track } from '@/data/music/types';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { Artwork } from '@/components/music/Artwork';
 import { CategoryTiles } from '@/components/music/CategoryTiles';
 import { hrefFor } from '@/components/music/links';
-import { playTrack } from '@/components/music/play';
+import { playTrack, toTrack } from '@/components/music/play';
 import { SearchField } from '@/components/music/SearchField';
 import { Shelves } from '@/components/music/ShelfView';
+import { TrackMenu } from '@/components/music/TrackMenu';
 import { EmptyState, LoadError, NeedsExtension } from '@/components/music/States';
 import { useCategories, useSearch, useYouTubeReady } from '@/data/music/queries';
 import type { MusicItem, SearchResults, Shelf } from '@/data/music/types';
+import { isMusicItemCurrent, isTrackRowCurrent } from '@/components/music/nowPlayingMatch';
+import { PlayingIndicator } from '@/components/music/PlayingIndicator';
 import { SkeletonBlock, SkeletonLine } from '@/components/Skeleton';
 import { ShelfSkeleton } from '@/skeletons/ShelfSkeleton';
+import { usePlayer } from '@/state/player';
 
 const KIND_LABEL: Record<MusicItem['kind'], string> = {
   song: 'Song',
@@ -41,18 +52,44 @@ const sectionTitle = 'mx-(--body-gutter) mt-3 type-title-2-emphasized';
 // Top Results: 3 columns, gap 20px; 118px cards with 90px artwork.
 const topGrid =
   'mx-(--body-gutter) mt-3 mb-8 grid grid-cols-3 gap-5 max-lg:grid-cols-2 max-[607px]:grid-cols-[minmax(0,1fr)] max-[607px]:gap-1';
+// The card is a relative box and the play/link layer fills it: a playable
+// item's track menu is a sibling over the card's bottom-right corner, because a
+// button can't be nested inside the card's own link or button.
+const topCard = 'group/top relative rounded-[8px] bg-quinary hover:bg-quaternary';
 const top =
-  'grid min-h-[118px] grid-cols-[90px_minmax(0,1fr)] items-center gap-x-3.5 rounded-[8px] bg-quinary px-3 py-3.5 text-left hover:bg-quaternary';
+  'grid min-h-[118px] w-full grid-cols-[90px_minmax(0,1fr)] items-center gap-x-3.5 px-3 py-3.5 text-left';
+const topMenu =
+  'absolute right-2 bottom-2 z-3 grid size-7 place-items-center rounded-full text-key opacity-0 transition-opacity duration-100 ease-in group-hover/top:opacity-100 focus-visible:opacity-100 hover:bg-quinary data-open:opacity-100';
 const topText = 'flex min-w-0 flex-col gap-0.5';
 
 function TopResult({ item }: { item: MusicItem }) {
   const href = hrefFor(item);
+  const playable = item.kind === 'song' || item.kind === 'video';
+  const current = usePlayer((s) => {
+    const activeSource = s.nowPlaying ? (s.queue[s.index]?.source ?? null) : null;
+    if (isMusicItemCurrent(s.nowPlaying?.videoId, activeSource, item, s.nowPlaying?.aliasVideoIds)) return true;
+    return playable
+      ? isTrackRowCurrent(s.nowPlaying, activeSource, {
+          videoId: item.id,
+          title: item.title,
+          artists: item.artists,
+          durationSec: item.durationSec,
+        })
+      : false;
+  });
+  const playing = usePlayer((s) => current && (s.status === 'playing' || s.status === 'buffering'));
   const body = (
     <>
-      <div className="w-[90px]">
+      <div className="relative w-[90px]">
         <Artwork src={item.thumbnail} displayWidth={90} radius={item.kind === 'artist' ? '50%' : 'var(--radius-artwork-small)'} />
+        {current && (
+          <PlayingIndicator
+            playing={playing}
+            className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
+          />
+        )}
       </div>
-      <div className={topText}>
+      <div className={playable ? `${topText} pr-9` : topText}>
         <span className="line-clamp-2 type-title-3">{item.title}</span>
         <span className="truncate type-callout text-secondary">
           {[KIND_LABEL[item.kind], item.kind === 'artist' ? null : item.artists.map((a) => a.name).join(', ')].filter(Boolean).join(' · ')}
@@ -60,14 +97,19 @@ function TopResult({ item }: { item: MusicItem }) {
       </div>
     </>
   );
-  return href ? (
-    <PrefetchLink to={href} className={top}>
-      {body}
-    </PrefetchLink>
-  ) : (
-    <button className={top} onClick={() => playTrack(item)}>
-      {body}
-    </button>
+  return (
+    <div className={topCard}>
+      {href ? (
+        <PrefetchLink to={href} className={top}>
+          {body}
+        </PrefetchLink>
+      ) : (
+        <button className={top} onClick={() => playTrack(item)}>
+          {body}
+        </button>
+      )}
+      {playable && <TrackMenu track={toTrack(item)} className={topMenu} />}
+    </div>
   );
 }
 
@@ -79,7 +121,7 @@ function ResultsSkeleton() {
       </div>
       <div className={topGrid} aria-hidden="true">
         {Array.from({ length: 6 }, (_, i) => (
-          <div key={i} className={top}>
+          <div key={i} className={`${topCard} ${top}`}>
             <SkeletonBlock width={90} height={90} radius="var(--radius-artwork-small)" />
             <div className={topText}>
               <SkeletonLine lineHeight={20} fontSize={15} width="70%" />
@@ -135,11 +177,69 @@ function Landing() {
   return <CategoryTiles groups={categories.data.map((g) => ({ ...g, title: g.title || 'Browse Categories' }))} />;
 }
 
+/**
+ * The enabled addons' rows for [query], played as they are (the phone's Addons
+ * search). Each addon's rows in its own order, addons in theirs.
+ */
+function AddonResults({ query }: { query: string }) {
+  const results = useQuery({
+    queryKey: ['addons', 'search', query],
+    queryFn: () => searchAddons(query),
+    staleTime: 5 * 60_000,
+  });
+  if (results.isError) return <LoadError error={results.error} onRetry={() => void results.refetch()} />;
+  if (!results.data) return <ResultsSkeleton />;
+  if (!results.data.length) {
+    return <EmptyState title="No Results" detail={`None of your addons has anything for “${query}”.`} />;
+  }
+  const tracks: Track[] = results.data.map(({ key, row, source }) => ({
+    videoId: key,
+    title: row.title,
+    artists: row.artist ? [{ name: row.artist, id: null }] : [{ name: addonName(source), id: null }],
+    album: row.album ? { name: row.album, id: null } : null,
+    durationSec: row.durationSec,
+    explicit: false,
+    thumbnail: row.artwork,
+    index: null,
+    plays: [addonName(source), row.isHiRes ? 'Hi-Res' : row.audioQuality].filter(Boolean).join(' · ') || null,
+  }));
+  return (
+    <section aria-label="Addon results" className="mt-3">
+      <TrackList tracks={tracks} variant="playlist" source={{ title: `Addons: ${query}`, type: 'search' }} />
+    </section>
+  );
+}
+
+const scopeButton =
+  'rounded-[7px] px-3 py-[3px] type-callout-emphasized text-secondary aria-pressed:bg-segmented-selected aria-pressed:text-primary aria-pressed:shadow-[0_1px_3px_rgb(0_0_0/0.12)]';
+
+/** YouTube Music or your addons, under the field (the phone's search source chips). Desktop, with an addon on. */
+function ScopePicker({ scope, onChange }: { scope: 'music' | 'addons'; onChange: (scope: 'music' | 'addons') => void }) {
+  const anyAddon = useAddons((s) => s.sources.some((x) => x.enabled));
+  useEffect(() => void ensureAddonsLoaded(), []);
+  if (!config.desktop || !anyAddon) return null;
+  return (
+    <div className="mx-(--body-gutter) mt-1 flex">
+      <div className="inline-flex gap-0.5 rounded-[9px] bg-segmented p-0.5" role="group" aria-label="Search in">
+        <button className={scopeButton} aria-pressed={scope === 'music'} onClick={() => onChange('music')}>
+          YouTube Music
+        </button>
+        <button className={scopeButton} aria-pressed={scope === 'addons'} onClick={() => onChange('addons')}>
+          Addons
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Search (report §6): a sticky bar with the field, then categories or grouped results. */
 export default function SearchPage() {
   const { missing } = useYouTubeReady();
   const [params, setParams] = useSearchParams();
   const query = params.get('q') ?? '';
+  const scope = config.desktop && params.get('in') === 'addons' ? 'addons' : 'music';
+  const setSearch = (q: string, nextScope = scope) =>
+    setParams({ ...(q ? { q } : {}), ...(nextScope === 'addons' ? { in: 'addons' } : {}) });
 
   return (
     <>
@@ -149,9 +249,22 @@ export default function SearchPage() {
         the suggestions inside it could only blur the bar itself and showed the page underneath unblurred.
       */}
       <div className="sticky top-0 z-[calc(var(--z-default)+5)] flex justify-center px-(--body-gutter) py-3 before:absolute before:inset-0 before:-z-1 before:bg-header-material before:[backdrop-filter:saturate(180%)_blur(20px)]">
-        <SearchField initial={query} onSearch={(q) => setParams(q ? { q } : {})} />
+        <SearchField initial={query} onSearch={(q) => setSearch(q)} />
       </div>
-      {missing ? <NeedsExtension what="and search YouTube Music" /> : query ? <Results query={query} /> : <Landing />}
+      <ScopePicker scope={scope} onChange={(next) => setSearch(query, next)} />
+      {scope === 'addons' ? (
+        query ? (
+          <AddonResults query={query} />
+        ) : (
+          <EmptyState title="Search Your Addons" detail="Songs straight from your addons, in the quality they offer." />
+        )
+      ) : missing ? (
+        <NeedsExtension what="and search YouTube Music" />
+      ) : query ? (
+        <Results query={query} />
+      ) : (
+        <Landing />
+      )}
     </>
   );
 }

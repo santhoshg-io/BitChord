@@ -164,7 +164,47 @@ export function mapTrack(node: unknown): Track | null {
     thumbnail: thumbnailOf(n),
     index: Number.isFinite(index) ? index : null,
     plays: plays ?? n.views ?? null,
+    ...menuActions(n.menu),
   };
+}
+
+/**
+ * What a row's own ⋯ menu offers that the app needs an id for: YouTube puts
+ * "Remove from playlist" (its entry's setVideoId) only on rows of a playlist
+ * the account can edit, and "Remove from history" (a feedback token) only on
+ * History's rows. Read from the parsed menu's raw endpoint payloads.
+ */
+function menuActions(menu: unknown): Pick<Track, 'removal' | 'historyToken'> {
+  let removal: Track['removal'] = null;
+  let labelled: string | null = null;
+  let anyToken: string | null = null;
+  const seen = new Set<unknown>();
+  const label = (o: Record<string, unknown>): string => {
+    const t = o.text as unknown;
+    if (typeof t === 'string') return t;
+    if (t && typeof t === 'object' && typeof (t as { text?: unknown }).text === 'string') return (t as { text: string }).text;
+    return '';
+  };
+  const walk = (node: unknown, depth: number, underHistory: boolean) => {
+    if (!node || typeof node !== 'object' || depth > 14 || seen.has(node)) return;
+    seen.add(node);
+    const o = node as Record<string, unknown>;
+    if (Array.isArray(o.actions) && typeof o.playlistId === 'string') {
+      for (const action of o.actions as (Record<string, unknown> | null)[]) {
+        if (action?.action === 'ACTION_REMOVE_VIDEO' && typeof action.setVideoId === 'string') {
+          removal = { playlistId: o.playlistId, setVideoId: action.setVideoId };
+        }
+      }
+    }
+    const history = underHistory || /history/i.test(label(o));
+    if (typeof o.feedbackToken === 'string') {
+      anyToken ??= o.feedbackToken;
+      if (history) labelled ??= o.feedbackToken;
+    }
+    for (const value of Object.values(o)) walk(value, depth + 1, history);
+  };
+  walk(menu, 0, false);
+  return { removal, historyToken: labelled ?? anyToken };
 }
 
 /** Which layout a shelf of these items gets (report §2). */
@@ -420,6 +460,24 @@ export function mapCategories(raw: unknown): CategoryGroup[] {
   };
   walk(raw);
   return groups;
+}
+
+/**
+ * The cover a category tile borrows: the first real artwork on the page the
+ * tile opens, as on the phone (YtMusicRepository.moodGenreArtwork). The
+ * moods page itself carries no artwork, only titles and stripe colours, so
+ * the tile takes its cover from the category's own shelves — playlists
+ * first, then a See All grid, then track rows. The shape comes with it:
+ * the URL as served is small, so the caller asks the CDN for the size it
+ * displays (sizedArtwork) — for square covers, not wide video stills.
+ */
+export function firstBrowseArtwork(page: BrowsePage): { thumbnail: string; wide: boolean } | null {
+  for (const shelf of page.shelves) {
+    for (const item of shelf.items) if (item.thumbnail) return { thumbnail: item.thumbnail, wide: item.wide };
+  }
+  for (const item of page.grid) if (item.thumbnail) return { thumbnail: item.thumbnail, wide: item.wide };
+  for (const track of page.tracks) if (track.thumbnail) return { thumbnail: track.thumbnail, wide: false };
+  return null;
 }
 
 /** A See All, mood or genre page: shelves, or a single grid, or a track list. */
